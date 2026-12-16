@@ -23,7 +23,8 @@ router) don't need to know or care which path ran.
 """
 import json
 import logging
-from typing import List, Dict, Tuple
+import re
+from typing import Dict, List, Tuple
 
 from . import vectorstore, store, progress
 from .config import settings
@@ -33,6 +34,17 @@ from .token_utils import count_tokens
 from .structured import is_valid_mermaid
 
 logger = logging.getLogger(__name__)
+
+_VALID_SEVERITIES = {
+    "critical": "Critical",
+    "high": "High",
+    "medium": "Medium",
+    "low": "Low",
+    "informational": "Informational",
+    "info": "Informational",
+}
+
+_VALID_ESCAPE_RE = re.compile(r'\\(["\\/bfnrt]|u[0-9a-fA-F]{4})|\\')
 
 FRAMEWORK_PROBE_QUERIES = [
     "security vulnerability weakness misconfiguration",
@@ -203,16 +215,192 @@ def _engagement_header(engagement_id: str) -> str:
     )
 
 
+def _extract_json_object(text: str) -> str:
+    """Strip markdown fences and isolate the outermost JSON object."""
+    cleaned = (text or "").strip()
+    match = re.search(r"```(?:json)?\s*(.*?)\s*```", cleaned, re.DOTALL | re.IGNORECASE)
+    if match:
+        cleaned = match.group(1).strip()
+    start = cleaned.find("{")
+    if start != -1:
+        end = cleaned.rfind("}")
+        if end > start:
+            return cleaned[start : end + 1]
+        return cleaned[start:]
+    return cleaned
+
+
+def _escape_control_chars_in_strings(text: str) -> str:
+    """Escape raw newlines, carriage returns, and tabs appearing inside JSON strings."""
+    out: List[str] = []
+    in_string = False
+    escaped = False
+    for ch in text:
+        if escaped:
+            out.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            out.append(ch)
+            if in_string:
+                escaped = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            out.append(ch)
+            continue
+        if in_string:
+            if ch == "\n":
+                out.append("\\n")
+            elif ch == "\r":
+                out.append("\\r")
+            elif ch == "\t":
+                out.append("\\t")
+            else:
+                out.append(ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _fix_invalid_escapes(text: str) -> str:
+    """Double-escape backslashes that do not form a valid JSON escape sequence."""
+    def _repl(match: re.Match) -> str:
+        if match.group(1) is not None:
+            return match.group(0)
+        return "\\\\"
+
+    return _VALID_ESCAPE_RE.sub(_repl, text)
+
+
+def _close_truncated_json(text: str) -> str:
+    """Close unclosed strings, arrays, or objects in truncated LLM JSON output."""
+    stack: List[str] = []
+    in_string = False
+    escaped = False
+    for ch in text:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_string:
+            escaped = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            continue
+        if not in_string:
+            if ch == "{":
+                stack.append("}")
+            elif ch == "[":
+                stack.append("]")
+            elif ch in ("}", "]") and stack and stack[-1] == ch:
+                stack.pop()
+
+    repaired = text.rstrip()
+    if in_string:
+        if escaped:
+            repaired += "\\"
+        repaired += '"'
+    repaired = re.sub(r",\s*$", "", repaired)
+    if stack:
+        repaired += "".join(reversed(stack))
+    return repaired
+
+
+def _parse_json_response(text: str) -> Dict:
+    candidate = _extract_json_object(text)
+    data = None
+
+    attempts = [
+        candidate,
+        re.sub(r",(\s*[}\]])", r"\1", candidate),
+        re.sub(
+            r",(\s*[}\]])",
+            r"\1",
+            _fix_invalid_escapes(_escape_control_chars_in_strings(candidate)),
+        ),
+        _close_truncated_json(
+            re.sub(
+                r",(\s*[}\]])",
+                r"\1",
+                _fix_invalid_escapes(_escape_control_chars_in_strings(candidate)),
+            )
+        ),
+    ]
+
+    last_err: Exception = ValueError("Empty JSON response")
+    for idx, attempt in enumerate(attempts):
+        try:
+            parsed = json.loads(attempt)
+            if isinstance(parsed, dict):
+                if idx > 0:
+                    logger.info("Repaired malformed LLM JSON on repair stage %d", idx)
+                data = parsed
+                break
+        except json.JSONDecodeError as exc:
+            last_err = exc
+
+    if data is None:
+        raise last_err
+
+    if "diagram" in data and data["diagram"] is not None:
+        if not isinstance(data["diagram"], str) or not is_valid_mermaid(data["diagram"]):
+            logger.warning("Invalid mermaid diagram in LLM response; setting to None")
+            data["diagram"] = None
+    return data
+
+
+def _normalize_report_payload(data: Dict) -> Dict:
+    """Normalize minor LLM schema deviations before Pydantic validation."""
+    if not isinstance(data, dict):
+        return data
+
+    data.setdefault("title", "Cybersecurity Assessment Report")
+    data.setdefault("client_context", "Not specified in uploaded artifacts.")
+    data.setdefault("scope", "Uploaded engagement documents.")
+    data.setdefault("executive_summary", "Security review completed.")
+    data.setdefault("findings", [])
+
+    raw_rating = str(data.get("overall_risk_rating", "Medium")).strip().lower()
+    data["overall_risk_rating"] = _VALID_SEVERITIES.get(raw_rating, "Medium")
+
+    recs = data.get("recommendations_summary")
+    if isinstance(recs, str):
+        data["recommendations_summary"] = [recs] if recs.strip() else []
+    elif not isinstance(recs, list):
+        data["recommendations_summary"] = []
+
+    cleaned_findings = []
+    for f in data.get("findings", []):
+        if not isinstance(f, dict):
+            continue
+        sev = str(f.get("severity", "Medium")).strip().lower()
+        f["severity"] = _VALID_SEVERITIES.get(sev, "Medium")
+        f.setdefault("title", "Untitled Finding")
+        f.setdefault("description", "No description provided.")
+        f.setdefault("evidence", "No direct evidence excerpt provided.")
+        f.setdefault("remediation", "Review and remediate according to least-privilege best practices.")
+        cleaned_findings.append(f)
+    data["findings"] = cleaned_findings
+    return data
+
+
 async def _call_json(system_prompt: str, user_content: str) -> Dict:
-    try:
-        return await _call_json_once(system_prompt, user_content)
-    except (json.JSONDecodeError, ValueError):
-        logger.warning("Malformed analysis JSON; retrying once")
-    try:
-        return await _call_json_once(system_prompt, user_content)
-    except (json.JSONDecodeError, ValueError):
-        logger.error("Model returned invalid JSON twice")
-        raise ValueError("Analysis model returned malformed output. Try again.")
+    repair_suffix = (
+        "\n\nCRITICAL FORMAT REMINDER: Return ONE strictly valid RFC 8259 JSON object ONLY. "
+        "Escape all double quotes and newlines inside string values. Do not include any prose "
+        "or markdown fences outside the JSON object."
+    )
+    last_err: Exception = ValueError("Unknown JSON error")
+    for attempt in range(1, 3):
+        prompt = system_prompt if attempt == 1 else system_prompt + repair_suffix
+        try:
+            return await _call_json_once(prompt, user_content)
+        except (json.JSONDecodeError, ValueError) as exc:
+            last_err = exc
+            logger.warning("Malformed analysis JSON on attempt %d/2: %s", attempt, exc)
+    logger.error("Model returned invalid JSON twice: %s", last_err)
+    raise ValueError("Analysis model returned malformed output. Try again.")
 
 
 async def _call_json_once(system_prompt: str, user_content: str) -> Dict:
@@ -224,24 +412,6 @@ async def _call_json_once(system_prompt: str, user_content: str) -> Dict:
     return _parse_json_response(raw)
 
 
-def _parse_json_response(text: str) -> Dict:
-    import re
-    pattern = r"```(?:json)?\s*(.*?)\s*```"
-    match = re.search(pattern, text, re.DOTALL | re.IGNORECASE)
-    if match:
-        text = match.group(1)
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
-        text = re.sub(r",(\s*[}\]])", r"\1", text)
-        data = json.loads(text)
-    if "diagram" in data and data["diagram"] is not None:
-        if not is_valid_mermaid(data["diagram"]):
-            logger.warning("Invalid mermaid diagram in LLM response; setting to None")
-            data["diagram"] = None
-    return data
-
-
 # ---- Flat path (small engagements) --------------------------------------
 
 async def _generate_flat(engagement_id: str, focus_instructions: str) -> SecurityReport:
@@ -249,7 +419,7 @@ async def _generate_flat(engagement_id: str, focus_instructions: str) -> Securit
     parts = ["=== Uploaded document excerpts ==="]
     for filename in filenames:
         for i, chunk in enumerate(vectorstore.get_document_chunks(engagement_id, filename)):
-            parts.append(f"[{filename} — chunk {i}]\n{chunk}")
+            parts.append(f"[{filename} \u2014 chunk {i}]\n{chunk}")
 
     user_content = (
         _engagement_header(engagement_id)
@@ -261,7 +431,7 @@ async def _generate_flat(engagement_id: str, focus_instructions: str) -> Securit
         user_content += f"\n\n=== Additional client instructions ===\n{focus_instructions}"
 
     data = await _call_json(FLAT_SYSTEM_PROMPT, user_content)
-    return SecurityReport.model_validate(data)
+    return SecurityReport.model_validate(_normalize_report_payload(data))
 
 
 # ---- Map-reduce path (large engagements) ---------------------------------
@@ -280,6 +450,7 @@ def _plan_map_batches(engagement_id: str, filenames: List[str], max_tokens: int)
         chunks = vectorstore.get_document_chunks(engagement_id, filename)
         plan.append((filename, _batch_chunks(chunks, max_tokens)))
     return plan
+
 
 async def _map_document(filename: str, batches: List[List[str]]) -> Tuple[List[Dict], List[str]]:
     all_findings: List[Dict] = []
@@ -328,7 +499,7 @@ async def _generate_map_reduce(engagement_id: str, focus_instructions: str) -> S
 
     user_content = "\n\n".join(reduce_parts)
     data = await _call_json(REDUCE_SYSTEM_PROMPT, user_content)
-    return SecurityReport.model_validate(data)
+    return SecurityReport.model_validate(_normalize_report_payload(data))
 
 
 # ---- Entry point ----------------------------------------------------------
