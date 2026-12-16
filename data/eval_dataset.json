@@ -1,0 +1,56 @@
+﻿[
+  {
+    "id": "CASE-01",
+    "category": "web_app_sqli_cmdi",
+    "filename": "vulnerable-app.py",
+    "content": "DB_PASS = \"Sup3rS3cret!2024\"\nquery = f\"SELECT * FROM users WHERE username = '{username}'\"\nsubprocess.run(f\"ping -c 1 {host}\", shell=True)\nimported = pickle.loads(payload)\nhashlib.md5(pw.encode()).hexdigest()",
+    "expected_cwes": ["CWE-89", "CWE-78", "CWE-502", "CWE-798", "CWE-327"],
+    "expected_cves": [],
+    "expected_guardrails": 0
+  },
+  {
+    "id": "CASE-02",
+    "category": "iam_wildcard_policy",
+    "filename": "iam-policy.json",
+    "content": "{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": [\n    {\"Effect\": \"Allow\", \"Principal\": \"*\", \"Action\": \"*\", \"Resource\": \"*\"},\n    {\"Effect\": \"Deny\", \"Principal\": \"*\", \"Action\": \"iam:DenyMFASetup\", \"Resource\": \"*\"}\n  ]\n}",
+    "expected_cwes": ["CWE-284"],
+    "expected_cves": [],
+    "expected_guardrails": 0
+  },
+  {
+    "id": "CASE-03",
+    "category": "policy_anti_hallucination",
+    "filename": "large-policy-document.txt",
+    "content": "Section 3.5: SMS-based MFA is prohibited across all corporate accounts.\nSection 7.1: All engineering teams must perform threat modeling within the SDL.",
+    "expected_cwes": [],
+    "expected_cves": [],
+    "expected_guardrails": 2
+  },
+  {
+    "id": "CASE-04",
+    "category": "cve_and_ioc_enrichment",
+    "filename": "incident-notes.txt",
+    "content": "Observed lateral movement attempt from 10.9.23.102 referencing CVE-2025-12345 and CVE-2024-99881.\nDebug flag: debug = True in staging service.",
+    "expected_cwes": ["CWE-489"],
+    "expected_cves": ["CVE-2025-12345", "CVE-2024-99881"],
+    "expected_guardrails": 0
+  },
+  {
+    "id": "CASE-05",
+    "category": "ssrf_and_traversal",
+    "filename": "file_fetcher.py",
+    "content": "resp = requests.get(url, timeout=5)\ntarget = os.path.join('/data/uploads', filename)",
+    "expected_cwes": ["CWE-918", "CWE-22"],
+    "expected_cves": [],
+    "expected_guardrails": 0
+  },
+  {
+    "id": "CASE-06",
+    "category": "clean_hardened_baseline",
+    "filename": "hardened_config.py",
+    "content": "import hashlib, hmac\ndigest = hmac.new(key, msg, hashlib.sha256).hexdigest()\nallowed = True",
+    "expected_cwes": [],
+    "expected_cves": [],
+    "expected_guardrails": 0
+  }
+]
