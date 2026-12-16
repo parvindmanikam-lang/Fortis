@@ -604,7 +604,11 @@ async function send() {
         body: JSON.stringify({ text }),
       });
       addMsg('assistant', r.text);
-      await loadEngagements(); await refreshFiles();
+      if (/^\/(new-engagement|use|close-engagement)\b/i.test(text)) {
+        await loadEngagements();
+      }
+      await refreshFiles();
+      $('chat').scrollTop = $('chat').scrollHeight;
     } catch (e) { addMsg('assistant', 'Error: ' + e.message); }
     busy = false;
     updateComposerState();
