@@ -73,7 +73,7 @@ if ($LASTEXITCODE -ne 0) {
     }
 
     if (Test-Path "$venvPy") {
-        & $venvPy -m pip uninstall --disable-pip-version-check --yes llama_cpp_python 2>$null | Out-Null
+        try { & $venvPy -m pip uninstall --disable-pip-version-check --yes llama-cpp-python 2>$null | Out-Null } catch {}
         $LASTEXITCODE = 0
     }
 
