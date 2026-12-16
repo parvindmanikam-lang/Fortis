@@ -1,7 +1,7 @@
 """
 Real inference backend: llama-cpp-python on a local Qwen3.5 GGUF.
 
-Loaded lazily — importing this module does not import llama_cpp or load
+Loaded lazily -- importing this module does not import llama_cpp or load
 weights. The model loads on first chat call (or explicitly via load_model
 from the desktop launcher / model manager), inside a lock, with a warm-up
 generation so the first user message doesn't absorb load time.
@@ -11,12 +11,11 @@ template is applied by llama.cpp; Qwen3.5 emits clean content without
 reasoning tags at these temperatures.
 """
 import asyncio
-import json
 import logging
 import os
 import threading
 import time
-from typing import List, Dict, Optional
+from typing import Dict, List, Optional
 
 from core.config import settings
 
@@ -29,6 +28,20 @@ _STATE: dict = {
 }
 
 _STOP_TOKENS = ["<|im_end|>", "</think>"]
+
+
+def _default_chat_max_tokens() -> int:
+    try:
+        return max(512, int(os.getenv("FORTIS_CHAT_MAX_TOKENS", "4096")))
+    except (TypeError, ValueError):
+        return 4096
+
+
+def _default_json_max_tokens() -> int:
+    try:
+        return max(1024, int(os.getenv("FORTIS_JSON_MAX_TOKENS", "4096")))
+    except (TypeError, ValueError):
+        return 4096
 
 
 def current_model_path() -> Optional[str]:
@@ -75,9 +88,9 @@ def model_status() -> Optional[str]:
 
 
 def _backend_wheel() -> str:
-    """Which llama-cpp wheel flavor is usable: "cuda" when the verified CUDA
-    marker exists and llama_cpp imports, "cpu" when llama_cpp imports without
-    the marker, "none" when there is no llama_cpp at all."""
+    """Which llama-cpp wheel flavor is usable: 'cuda' when the verified CUDA
+    marker exists and llama_cpp imports, 'cpu' when llama_cpp imports without
+    the marker, 'none' when there is no llama_cpp at all."""
     try:
         import llama_cpp  # noqa: F401
     except Exception:
@@ -91,7 +104,7 @@ def _backend_wheel() -> str:
 
 def hardware_status(hw: Optional["Hardware"] = None) -> Dict[str, object]:
     """Hardware/offload snapshot for /api/model/status. `offload` is
-    "unknown" before the first load; a zero layer count is reported as "cpu"
+    'unknown' before the first load; a zero layer count is reported as 'cpu'
     even when CUDA is available so the UI can warn about failed offload."""
     if hw is None:
         try:
@@ -119,17 +132,7 @@ def hardware_status(hw: Optional["Hardware"] = None) -> Dict[str, object]:
 
 
 def _auto_gpu_layers(path: Optional[str] = None) -> int:
-    """Chooses n_gpu_layers when settings.n_gpu_layers is -1 (auto).
-
-    An explicit value >= 0 is passed through verbatim. With a usable CUDA
-    build, full offload (999) requires free VRAM to cover the model file plus
-    an estimated KV cache of kv_gb = (n_ctx / 8192) * model_gb * 0.35 with a
-    0.5 GB safety margin; otherwise a proportional layer count
-    max(1, int(999 * free_vram / (model_gb + kv_gb))) clamped to 95% is used
-    (llama.cpp scales its numeric layer parameter against the true layer
-    count, so a fraction of 999 offloads roughly that fraction of layers).
-    Without CUDA this is always 0.
-    """
+    """Chooses n_gpu_layers when settings.n_gpu_layers is -1 (auto)."""
     try:
         if settings.n_gpu_layers >= 0:
             return settings.n_gpu_layers
@@ -321,10 +324,11 @@ async def chat(
     ensure_loaded()
     llm = _STATE["model"]
     loop = asyncio.get_running_loop()
-    # Resolve the default outside the executor closure: assigning to
-    # max_tokens inside run() would make it a closure-local name and the
-    # first read would raise UnboundLocalError.
-    limit = max_tokens if max_tokens is not None else (3072 if json_mode else 2048)
+    limit = (
+        max_tokens
+        if max_tokens is not None
+        else (_default_json_max_tokens() if json_mode else _default_chat_max_tokens())
+    )
 
     def run() -> str:
         out = _complete(llm, messages, temperature, limit)
@@ -338,19 +342,26 @@ async def chat(
 
 
 async def chat_stream(
-    messages: List[Dict[str, str]], temperature: float = 0.2
+    messages: List[Dict[str, str]],
+    temperature: float = 0.2,
+    max_tokens: int | None = None,
 ):
     ensure_loaded()
     llm = _STATE["model"]
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue = asyncio.Queue()
+    limit = max_tokens if max_tokens is not None else _default_chat_max_tokens()
 
     def run():
         try:
-            stream = _complete(llm, messages, temperature, 2048, stream=True)
+            stream = _complete(llm, messages, temperature, limit, stream=True)
             in_reasoning = False
+            truncated = False
             for part in stream:
-                delta = part["choices"][0].get("delta", {})
+                choice = part["choices"][0]
+                if choice.get("finish_reason") == "length":
+                    truncated = True
+                delta = choice.get("delta", {})
                 piece = delta.get("content") or ""
                 reasoning = delta.get("reasoning_content") or ""
                 if piece and "</think>" in piece:
@@ -359,6 +370,12 @@ async def chat_stream(
                     loop.call_soon_threadsafe(queue.put_nowait, ("t", piece))
                 elif reasoning and not in_reasoning:
                     in_reasoning = True  # suppress reasoning from the UI stream
+            if truncated:
+                logger.warning("Chat stream hit max_tokens=%d limit", limit)
+                loop.call_soon_threadsafe(
+                    queue.put_nowait,
+                    ("t", "\n\n*[Response reached the output token limit. Ask 'continue' to see the remaining details.]*"),
+                )
             loop.call_soon_threadsafe(queue.put_nowait, ("done", ""))
         except Exception as e:
             loop.call_soon_threadsafe(queue.put_nowait, ("error", str(e)))
