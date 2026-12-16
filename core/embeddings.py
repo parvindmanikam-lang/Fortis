@@ -68,11 +68,19 @@ def _load_model(device: str):
             "Loading embedding model %s in strict offline mode (local_files_only=True)",
             settings.embedding_model,
         )
-        return SentenceTransformer(
-            settings.embedding_model,
-            device=device,
-            local_files_only=True,
-        )
+        try:
+            return SentenceTransformer(
+                settings.embedding_model,
+                device=device,
+                local_files_only=True,
+            )
+        except TypeError as exc:
+            if "local_files_only" not in str(exc):
+                raise
+            return SentenceTransformer(
+                settings.embedding_model,
+                device=device,
+            )
     return SentenceTransformer(settings.embedding_model, device=device)
 
 

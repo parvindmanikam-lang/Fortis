@@ -128,4 +128,4 @@ def build_chat_messages(
             ),
         }
     )
-    return messagesS
+    return messages
