@@ -32,6 +32,7 @@ from engine import chat
 from .reports.schema import SecurityReport
 from .token_utils import count_tokens
 from .structured import is_valid_mermaid
+from .frameworks.validator import validate_control
 
 logger = logging.getLogger(__name__)
 
@@ -380,6 +381,9 @@ def _normalize_report_payload(data: Dict) -> Dict:
         f.setdefault("description", "No description provided.")
         f.setdefault("evidence", "No direct evidence excerpt provided.")
         f.setdefault("remediation", "Review and remediate according to least-privilege best practices.")
+        fw, cid = validate_control(f.get("framework"), f.get("control_id"))
+        f["framework"] = fw
+        f["control_id"] = cid
         cleaned_findings.append(f)
     data["findings"] = cleaned_findings
     return data
