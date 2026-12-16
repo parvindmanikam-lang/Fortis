@@ -20,7 +20,7 @@ from core.triage_agent import run_triage_on_texts  # noqa: E402
 
 
 def evaluate_dataset(dataset_path: Path) -> Dict[str, object]:
-    cases = json.loads(dataset_path.read_text(encoding="utf-8"))
+    cases = json.loads(dataset_path.read_text(encoding="utf-8-sig"))
 
     tp = fp = fn = 0
     per_case_f1: List[float] = []
