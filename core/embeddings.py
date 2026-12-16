@@ -21,6 +21,11 @@ from .config import settings
 logger = logging.getLogger(__name__)
 
 _BACKEND = os.getenv("EMBEDDING_BACKEND", "sentence-transformers")
+_OFFLINE_MODE = os.getenv("FORTIS_OFFLINE_MODE", "1").strip().lower() not in ("0", "false", "no")
+if _OFFLINE_MODE:
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 
 _resolved_device: str = ""
 _cuda_broken: bool = False
@@ -57,6 +62,17 @@ def _demote_to_cpu() -> None:
 @lru_cache(maxsize=1)
 def _load_model(device: str):
     from sentence_transformers import SentenceTransformer
+
+    if _OFFLINE_MODE:
+        logger.info(
+            "Loading embedding model %s in strict offline mode (local_files_only=True)",
+            settings.embedding_model,
+        )
+        return SentenceTransformer(
+            settings.embedding_model,
+            device=device,
+            local_files_only=True,
+        )
     return SentenceTransformer(settings.embedding_model, device=device)
 
 
