@@ -58,6 +58,7 @@ _REFUSAL_MARKERS = (
     "please ask a cybersecurity question",
 )
 
+
 def _is_stub_backend() -> bool:
     return is_stub_backend()
 
@@ -136,6 +137,8 @@ class Orchestrator:
             return self._close_active()
         if low.startswith("/report"):
             return self._report_cmd(t[len("/report"):])
+        if low.startswith("/triage"):
+            return self._triage_cmd()
         return None
 
     def _report_cmd(self, body: str) -> str:
@@ -157,6 +160,15 @@ class Orchestrator:
             return f"Report generation failed: {result['error']}"
         return format_report_reply(result, _is_stub_backend())
 
+    def _triage_cmd(self) -> str:
+        eng = self.active_engagement()
+        if not eng:
+            return "No active engagement. Use `/new-engagement Client :: Name` or the + button."
+        from core.triage_agent import run_engagement_triage
+
+        label = f"{eng['client_name']} — {eng['name']}"
+        return run_engagement_triage(eng["id"], label)
+
     def _list_engagements(self) -> str:
         engagements = store.list_engagements()
         if not engagements:
@@ -177,7 +189,6 @@ class Orchestrator:
         eng = self.create_engagement(parts[0], parts[1], parts[2] if len(parts) > 2 else "")
         client = store.get_engagement(eng["id"])["client_name"]
         return f"Created and activated **{client} — {eng['name']}** (`{eng['id']}`)."
-
 
     def _whoami(self) -> str:
         eng = self.active_engagement()
